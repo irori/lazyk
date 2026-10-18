@@ -75,10 +75,26 @@ typedef struct tagPair {
 #define COMB_WRITE	mkcomb(6)
 #define COMB_INC	mkcomb(7)
 #define COMB_CONS	mkcomb(8)
+#define COMB_Y		mkcomb(9)
+
+// constructors (see "Constructors" below)
+#define COMB_MKCON	mkcomb(10)
+// The three fields, the CON_BASE bit, the tag of mkcomb and the sign bit
+// fit in an intptr_t.
+#define CON_BITS	((int)(sizeof(intptr_t) * 8 - 4) / 3)
+#define CON_MAX		(((intptr_t)1 << CON_BITS) - 1)
+#define CON_BASE	((intptr_t)1 << 3 * CON_BITS)
+#define mkcon(k,p,q)	mkcomb(CON_BASE | (intptr_t)(k) << 2 * CON_BITS | \
+                               (intptr_t)(p) << CON_BITS | (q))
+#define iscon(c)	(iscomb(c) && combof(c) >= CON_BASE)
+#define con_fields(c)	((int)(combof(c) >> 2 * CON_BITS & CON_MAX))
+#define con_before(c)	((int)(combof(c) >> CON_BITS & CON_MAX))
+#define con_after(c)	((int)(combof(c) & CON_MAX))
+#define con_nargs(c)	(con_fields(c) + con_before(c) + 1 + con_after(c))
 
 // arithmetic and comparison on numbers (see "Numbers" below)
 enum {
-    NUMOP_ADD = 9,
+    NUMOP_ADD = 11,
     NUMOP_SUB,
     NUMOP_MUL,
     NUMOP_DIV,
@@ -92,6 +108,9 @@ enum {
 };
 #define isnumop(c)	\
     (iscomb(c) && combof(c) >= NUMOP_ADD && combof(c) <= NUMOP_GT)
+
+// the combinators that the loader puts in front of recognized terms
+#define isrecognized(c)	((c) == COMB_Y || (c) == COMB_MKCON || isnumop(c))
 
 /* character */
 #define ischar(c)	(((intptr_t)(c) & 0x07) == 0x03)
@@ -533,6 +552,9 @@ struct numop {
     {mkcomb(NUMOP_GE), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s``s``si`k``s`k`sik`k`kk``s`kk``s``si`k``s`k`sik`k`k`ki"},
     {mkcomb(NUMOP_LT), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s``s``si`k``s`k`sik`k`k`ki``s`kk``s``si`k``s`k`sik`k`kk"},
     {mkcomb(NUMOP_GT), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s``s`ks``s`kk``s``si`k``s`k`sik`k`k`ki`k``s``si`k``s`k`sik`k`kk"},
+    // not numbers, but recognized in the same way
+    {COMB_Y, "```ss`s``s`ksk`k``sii"},
+    {COMB_MKCON, "``s``s`ks``s`k`s`ks``s`k`s`k`s``si`k``s``s`ks``s`kk``s`ksk`k``s``s`ks``s`kks`kk``s`k`s`kk``s`k`s``s`ks``s`kk``si`kk``s`kk``s`ks``s`kk``si`kk`k`k`ki"},
 };
 #define NUM_NUMOPS	(sizeof(numops) / sizeof(numops[0]))
 
@@ -589,7 +611,7 @@ void numops_init(void)
 // Whether c is the term at *p (which is advanced past the term).
 int matches(Cell c, const char **p)
 {
-    if (ispair(c) && isnumop(car(c)))
+    if (ispair(c) && isrecognized(car(c)))
         c = cdr(c);  // a recognized subterm
     if (ischar(c)) {  // a recognized numeral
         const char *t = numeral_terms[charof(c)];
@@ -622,6 +644,21 @@ Cell recognize(Cell c, uint64_t hash)
     }
     return c;
 }
+
+/**********************************************************************
+ *  Constructors
+ **********************************************************************/
+
+// hs2lazy builds a constructor with `k` fields, `p` constructors before it
+// and `q` after it as `term q p k`, where `term` computes the Scott encoding
+// `\a1..ak f1..fn -> f(p+1) a1..ak` (`n = p+1+q`) from the numerals `q`,
+// `p` and `k`. The loader replaces `term` with `(MKCON term)`. `MKCON` does
+// not evaluate `q`, `p` and `k`. If they are number cells, `MKCON` returns
+// the native combinator
+//
+//   `CON(k,p,q) a1..ak f1..fn -> f(p+1) a1..ak`
+//
+// which behaves as the encoding. If not, `MKCON` reduces `term q p k`.
 
 void eval(Cell root);
 
@@ -806,6 +843,53 @@ void eval(Cell root)
             else {
                 POP_;
                 TOP = cdr(TOP);	// the term
+            }
+        }
+        else if (TOP == COMB_Y && APPLICABLE(2))
+        { // Y term f -> x where x = f x, a cyclic node. It computes the
+          // same result as term f.
+            Cell f = ARG(2);
+            DROP(2);
+            SET(TOP, f, TOP);
+        }
+        else if (TOP == COMB_MKCON && APPLICABLE(4))
+        { // MKCON term q p k -> CON(k,p,q), or term q p k (see "Constructors")
+            Cell q = ARG(2), p = ARG(3), k = ARG(4);
+            if (ischar(k) && ischar(p) && ischar(q) && charof(k) <= CON_MAX &&
+                charof(p) <= CON_MAX && charof(q) <= CON_MAX) {
+                Cell r = mkcon(charof(k), charof(p), charof(q));
+                DROP(4);
+                SET(TOP, COMB_I, r);
+                TOP = r;
+            }
+            else {
+                POP_;
+                TOP = cdr(TOP);	// the term
+            }
+        }
+        else if (iscon(TOP) && APPLICABLE(con_nargs(TOP)))
+        { // CON(k,p,q) a1..ak f1..fn -> f(p+1) a1..ak
+            int k = con_fields(TOP);
+            int n = con_nargs(TOP);
+            Cell f, a = NULL;
+            int i;
+            if (k > 1)
+                a = alloc(k - 1);
+            f = ARG(k + con_before(TOP) + 1);
+            if (k == 0) {
+                DROP(n);
+                SET(TOP, COMB_I, f);
+                TOP = f;
+            }
+            else {
+                Cell last;
+                for (i = 0; i < k - 1; i++) {
+                    SET(a+i, f, ARG(i+1));	// f a1..a(i+1)
+                    f = a+i;
+                }
+                last = ARG(k);
+                DROP(n);
+                SET(TOP, f, last);	// f a1..ak
             }
         }
         else if (ischar(TOP) && APPLICABLE(2)) {

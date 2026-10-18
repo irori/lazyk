@@ -1,0 +1,2 @@
+# the constructor builder with p = succ (succ 0), which is not a number cell: the term is reduced as it is (q = 0, k = 1; it picks the third function, I, of the field 65)
+`k````s``s`ks``s`kk``s`ks``s`k`sik`kk`````````s``s`ks``s`k`s`ks``s`k`s`k`s``si`k``s``s`ks``s`kk``s`ksk`k``s``s`ks``s`kks`kk``s`k`s`kk``s`k`s``s`ks``s`kk``si`kk``s`kk``s`ks``s`kk``si`kk`k`k`ki`ki``s``s`ksk``s``s`ksk`ki``s``s`ksk`ki`````ss``ssk`s``s`ksk`sii`k````s``ss`s`s`s``sisk`s``s`kski`k````s``ss`s`s`s``sisk`s``s`kskii````s``s`ks``s`kk``s`ks``s`k`sik`kk```s``ssii``s``s`kskik

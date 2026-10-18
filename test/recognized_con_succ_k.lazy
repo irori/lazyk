@@ -1,0 +1,2 @@
+# the constructor builder with k = succ (succ 0), which is not a number cell: the term is reduced as it is (q = p = 0; it passes the fields 66 and 65 to K I)
+`k````s``s`ks``s`kk``s`ks``s`k`sik`kk````````s``s`ks``s`k`s`ks``s`k`s`k`s``si`k``s``s`ks``s`kk``s`ksk`k``s``s`ks``s`kks`kk``s`k`s`kk``s`k`s``s`ks``s`kk``si`kk``s`kk``s`ks``s`kk``si`kk`k`k`ki`ki`ki``s``s`ksk``s``s`ksk`ki````s``ss`s`s`s``sisk`s``s`kski`````ss``ssk`s``s`ksk`sii`ki````s``s`ks``s`kk``s`ks``s`k`sik`kk```s``ssii``s``s`kskik
