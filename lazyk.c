@@ -16,6 +16,8 @@
 #define VERSION "1.0.0"
 
 #define INITIAL_HEAP_SIZE 128*1024
+// After a GC, the heap is at least HEAP_RATIO times the live cells.
+#define HEAP_RATIO	3
 #define RDSTACK_SIZE	100000
 
 // Verbosity levels
@@ -177,10 +179,10 @@ void gc_run(Cell *save1, Cell *save2)
     if (verbosity >= V_GC)
         fprintf(stderr, "GC: %d / %d\n", num_alive, heap_size);
 
-    if (heap_size != next_heap_size || num_alive * 8 > next_heap_size) {
+    if (heap_size != next_heap_size || num_alive * HEAP_RATIO > next_heap_size) {
         heap_size = next_heap_size;
-        if (num_alive * 8 > next_heap_size)
-            next_heap_size = num_alive * 8;
+        if (num_alive * HEAP_RATIO > next_heap_size)
+            next_heap_size = num_alive * HEAP_RATIO;
 
         free(free_area);
         free_area = NULL;
