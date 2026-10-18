@@ -92,6 +92,7 @@ double total_gc_time = 0.0;
 void gc_run(Cell *save1, Cell *save2);
 void rs_copy(void);
 Cell copy_cell(Cell c);
+Cell copy_ref(Cell c);
 
 void errexit(char *fmt, ...)
 {
@@ -162,13 +163,13 @@ void gc_run(Cell *save1, Cell *save2)
 
     rs_copy();
     if (save1)
-        *save1 = copy_cell(*save1);
+        *save1 = copy_ref(*save1);
     if (save2)
-        *save2 = copy_cell(*save2);
+        *save2 = copy_ref(*save2);
 
     while (scan < free_ptr) {
-        car(scan) = copy_cell(car(scan));
-        cdr(scan) = copy_cell(cdr(scan));
+        car(scan) = copy_ref(car(scan));
+        cdr(scan) = copy_ref(cdr(scan));
         scan++;
     }
 
@@ -188,6 +189,16 @@ void gc_run(Cell *save1, Cell *save2)
     total_gc_time += (clock() - start) / (double)CLOCKS_PER_SEC;
 }
 
+// Copies a reference from a cell, skipping indirections: a reference to
+// (I x) becomes a reference to x. This is safe because the reducer does not
+// rewrite an indirection.
+Cell copy_ref(Cell c)
+{
+    while (ispair(c) && car(c) == COMB_I)
+        c = cdr(c);
+    return copy_cell(c);
+}
+
 Cell copy_cell(Cell c)
 {
     Cell r;
@@ -199,14 +210,7 @@ Cell copy_cell(Cell c)
 
     r = free_ptr++;
     car(r) = car(c);
-    if (car(c) == COMB_I) {
-        Cell tmp = cdr(c);
-        while (ispair(tmp) && car(tmp) == COMB_I)
-            tmp = cdr(tmp);
-        cdr(r) = tmp;
-    }
-    else
-        cdr(r) = cdr(c);
+    cdr(r) = cdr(c);
     car(c) = COPIED;
     cdr(c) = r;
     return r;
@@ -232,6 +236,8 @@ void rs_init(void)
         rd_stack.stack[i] = UNUSED_MARKER;
 }
 
+// Uses copy_cell, not copy_ref: the reducer reads an argument from the cdr
+// of a stack entry, so a stack entry must not skip an indirection.
 void rs_copy(void)
 {
     Cell *c;
