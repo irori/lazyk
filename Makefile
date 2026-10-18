@@ -1,7 +1,7 @@
 CFLAGS = -std=c99 -Wall -O2
 PREFIX = /usr/local
 
-lazyk: lazyk.c
+lazyk: lazyk.c numlits.h
 	$(CC) $(CFLAGS) -o $@ $<
 
 test: lazyk

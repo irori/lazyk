@@ -76,6 +76,23 @@ typedef struct tagPair {
 #define COMB_INC	mkcomb(7)
 #define COMB_CONS	mkcomb(8)
 
+// arithmetic and comparison on numbers (see "Numbers" below)
+enum {
+    NUMOP_ADD = 9,
+    NUMOP_SUB,
+    NUMOP_MUL,
+    NUMOP_DIV,
+    NUMOP_MOD,
+    NUMOP_EQ,
+    NUMOP_NE,
+    NUMOP_LE,
+    NUMOP_GE,
+    NUMOP_LT,
+    NUMOP_GT,
+};
+#define isnumop(c)	\
+    (iscomb(c) && combof(c) >= NUMOP_ADD && combof(c) <= NUMOP_GT)
+
 /* character */
 #define ischar(c)	(((intptr_t)(c) & 0x07) == 0x03)
 #define mkchar(n)	CELL(((n) << 3) + 0x03)
@@ -358,8 +375,11 @@ void rs_push(Cell c)
  *  Loader
  **********************************************************************/
 
-Cell read_one(FILE *fp, int i_is_iota);
-Cell read_many(FILE *fp, int closing_char);
+Cell read_one(FILE *fp, int i_is_iota, uint64_t *hash);
+Cell read_many(FILE *fp, int closing_char, uint64_t *hash);
+Cell recognize(Cell c, uint64_t hash);
+uint64_t hash_pair(uint64_t h1, uint64_t h2);
+uint64_t hash_comb(Cell c);
 
 Cell load_program(const char *fname)
 {
@@ -374,7 +394,8 @@ Cell load_program(const char *fname)
             errexit("cannot open %s\n", fname);
     }
 
-    c = read_many(fp, EOF);
+    uint64_t hash;
+    c = read_many(fp, EOF, &hash);
 
     if (fname != NULL)
         fclose(fp);
@@ -395,56 +416,70 @@ int next_char(FILE *fp)
     return c;
 }
 
-Cell read_many(FILE *fp, int closing_char)
+// Both readers also return the structural hash of the term they read
+// (see recognize()).
+Cell read_many(FILE *fp, int closing_char, uint64_t *hash)
 {
     int c;
     Cell obj;
+    uint64_t h;
 
     c = next_char(fp);
-    if (c == closing_char)
+    if (c == closing_char) {
+        *hash = hash_comb(COMB_I);
         return COMB_I;
+    }
     ungetc(c, fp);
 
-    PUSH(read_one(fp, 0));
+    PUSH(read_one(fp, 0, hash));
     while ((c = next_char(fp)) != closing_char) {
         ungetc(c, fp);
-        obj = read_one(fp, 0);
+        obj = read_one(fp, 0, &h);
         obj = pair(TOP, obj);
-        TOP = obj;
+        *hash = hash_pair(*hash, h);
+        TOP = recognize(obj, *hash);
     }
     return POP;
 }
 
-Cell read_one(FILE *fp, int i_is_iota)
+Cell read_one(FILE *fp, int i_is_iota, uint64_t *hash)
 {
     int c;
     Cell obj;
+    uint64_t h;
 
     c = next_char(fp);
     switch (c) {
     case '`': case '*':
-        PUSH(read_one(fp, c == '*'));
-        obj = read_one(fp, c == '*');
+        PUSH(read_one(fp, c == '*', hash));
+        obj = read_one(fp, c == '*', &h);
         obj = pair(TOP, obj);
         POP_;
-        return obj;
+        *hash = hash_pair(*hash, h);
+        return recognize(obj, *hash);
     case '(':
-        obj = read_many(fp, ')');
+        obj = read_many(fp, ')', hash);
         return obj;
-    case 's': case 'S': return COMB_S;
-    case 'k': case 'K': return COMB_K;
-    case 'i': return i_is_iota ? COMB_IOTA : COMB_I;
-    case 'I': return COMB_I;
+    case 's': case 'S': obj = COMB_S; break;
+    case 'k': case 'K': obj = COMB_K; break;
+    case 'i': obj = i_is_iota ? COMB_IOTA : COMB_I; break;
+    case 'I': obj = COMB_I; break;
     case '0': case '1': {
         obj = COMB_I;
+        h = hash_comb(COMB_I);
         do {
-            if (c == '0')
+            if (c == '0') {
                 obj = pair(pair(obj, COMB_S), COMB_K);
-            else
+                h = hash_pair(hash_pair(h, hash_comb(COMB_S)), hash_comb(COMB_K));
+            }
+            else {
                 obj = pair(COMB_S, pair(COMB_K, obj));
+                h = hash_pair(hash_comb(COMB_S), hash_pair(hash_comb(COMB_K), h));
+            }
             c = next_char(fp);
         } while (c == '0' || c == '1');
         ungetc(c, fp);
+        *hash = h;
         return obj;
     }
     case EOF:
@@ -453,6 +488,187 @@ Cell read_one(FILE *fp, int i_is_iota)
     default:
         errexit("parse error: %c\n", c);
 	return NULL;
+    }
+    *hash = hash_comb(obj);
+    return obj;
+}
+
+/**********************************************************************
+ *  Numbers
+ **********************************************************************/
+
+// hs2lazy writes integer literals as fixed Church numerals. It compiles the
+// Int operators to fixed terms `\m n -> m I (n I (op m n))`, where `op`
+// computes on Church numerals. The loader replaces each numeral for `n` with
+// the number cell `CHAR(n)`. It replaces each operator term `term` with
+// `(OP term)`, where `OP` is one of `mkcomb(NUMOP_ADD)`..`mkcomb(NUMOP_GT)`:
+//
+//   `OP term x y` -> the result, computed on machine integers
+//
+// These replacements do not change the result of a program:
+// - Let `t` be the numeral term for `n`, and `f` and `z` any terms. `t` and
+//   `t f` reach weak head normal form and do not evaluate `f`. `t f z`
+//   unfolds lazily to `f (... (f z))` with `n` applications of `f`.
+//   `CHAR(n)` behaves the same.
+// - The operator term evaluates `x` and then `y` (`m I` and `n I`). `OP`
+//   evaluates them in the same order. If both are number cells, `OP`
+//   computes the result. If not, or on division by zero or overflow, `OP`
+//   reduces `term x y`.
+// The loader keeps `term`, so that it can match a term that contains
+// recognized subterms.
+struct numop {
+    Cell comb;
+    const char *term;
+    uint64_t hash;
+} numops[] = {
+    // the terms of Builtin.hs in hs2lazy
+    {mkcomb(NUMOP_ADD), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``si`k`s``s`ksk"},
+    {mkcomb(NUMOP_SUB), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s`k```sii``s``s`ks``s`k`s``si`k`kk``s`k`s`k`s``s`ksk``s``s`ks``s`kk``sii`k``s``s``si`k`kk``si`kii`k`k`ki``s`k`s``si`k``s``s``si`k`kk``si`kii``s`kk``s``si`k``s`k`sik`k`k`ki"},
+    {mkcomb(NUMOP_MUL), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`ksk"},
+    {mkcomb(NUMOP_DIV), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s```ss`s``s`ks``s`kk``s`k`s``s`ks``s`kk``s``s`ks``s`k`s``si`k`kk`s`k`s``s`ksk`k`k`ki``s`kk``si`k``s``s``si`k`kk``si`kii`k``sii``s`kk``s`k`si``s`kk``s``si`k``s`k`sik`k`k`ki"},
+    {mkcomb(NUMOP_MOD), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s```ss`s``s`ks``s`kk``s`k`s``s`ks``s``s`ks``s`kk``s`ks`s``si`k`kk`k``s`kk``s`k```sii``s``s`ks``s`k`s``si`k`kk``s`k`s`k`s``s`ksk``s``s`ks``s`kk``sii`k``s``s``si`k`kk``si`kii`k`k`ki``s``s``si`k`kk``si`kii``s`kk``si`k``s``s``si`k`kk``si`kii`k``sii``s`kk``s`k`si``s`kk``s``si`k``s`k`sik`k`k`ki"},
+    {mkcomb(NUMOP_EQ), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s`k``si`kk``s`k`s``si`k``si`k`ki``s`kk``s``si`k``s`k`s``si`k`kik`k``s``si`kk`k```sii``s`k``s`k`s``si`k`kik``sii"},
+    {mkcomb(NUMOP_NE), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s`k``si`kk``s`k`s``si`k``si`k`ki``s`kk``s``si`k``s`k`s``si`kkk`k``s``si`k`ki`k```sii``s`k``s`k`s``si`kkk``sii"},
+    {mkcomb(NUMOP_LE), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s``s`ks``s`kk``s``si`k``s`k`sik`k`kk`k``s``si`k``s`k`sik`k`k`ki"},
+    {mkcomb(NUMOP_GE), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s``s``si`k``s`k`sik`k`kk``s`kk``s``si`k``s`k`sik`k`k`ki"},
+    {mkcomb(NUMOP_LT), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s`k`s``s``si`k``s`k`sik`k`k`ki``s`kk``s``si`k``s`k`sik`k`kk"},
+    {mkcomb(NUMOP_GT), "``s``s`ks``s`kk``si`ki``s`k`s``si`ki``s``s`ks``s`kk``s``si`k``s`k`sik`k`k`ki`k``s``si`k``s`k`sik`k`kk"},
+};
+#define NUM_NUMOPS	(sizeof(numops) / sizeof(numops[0]))
+
+#include "numlits.h"
+
+// The recognized terms: numops[0..NUM_NUMOPS-1], then the numerals.
+#define NUM_ENTRIES	(NUM_NUMOPS + NUM_NUMERALS)
+#define REC_TABLE_SIZE	1024
+static uint64_t entry_hashes[NUM_ENTRIES];
+static int rec_table[REC_TABLE_SIZE];	// entry index + 1; 0 is empty
+
+static const char *entry_term(int i)
+{
+    return i < NUM_NUMOPS ? numops[i].term : numeral_terms[i - NUM_NUMOPS];
+}
+
+// Structural hash of a term, to find the candidates for recognize() fast.
+uint64_t hash_pair(uint64_t h1, uint64_t h2)
+{
+    uint64_t h = (h1 * 0x9e3779b97f4a7c15ULL) ^ (h2 + 0x632be59bd9b4e019ULL);
+    return (h ^ (h >> 29)) * 0xbf58476d1ce4e5b9ULL;
+}
+
+uint64_t hash_comb(Cell c)
+{
+    return (uint64_t)(intptr_t)c * 0xd6e8feb86659fd93ULL;
+}
+
+uint64_t hash_term(const char **p)
+{
+    uint64_t h;
+    switch (*(*p)++) {
+    case '`':
+        h = hash_term(p);
+        return hash_pair(h, hash_term(p));
+    case 's': return hash_comb(COMB_S);
+    case 'k': return hash_comb(COMB_K);
+    default: return hash_comb(COMB_I);
+    }
+}
+
+void numops_init(void)
+{
+    int i, j;
+    for (i = 0; i < NUM_ENTRIES; i++) {
+        const char *p = entry_term(i);
+        entry_hashes[i] = hash_term(&p);
+        for (j = entry_hashes[i] % REC_TABLE_SIZE; rec_table[j]; j = (j + 1) % REC_TABLE_SIZE)
+            ;
+        rec_table[j] = i + 1;
+    }
+}
+
+// Whether c is the term at *p (which is advanced past the term).
+int matches(Cell c, const char **p)
+{
+    if (ispair(c) && isnumop(car(c)))
+        c = cdr(c);  // a recognized subterm
+    if (ischar(c)) {  // a recognized numeral
+        const char *t = numeral_terms[charof(c)];
+        size_t n = strlen(t);
+        if (strncmp(*p, t, n) != 0)
+            return 0;
+        *p += n;
+        return 1;
+    }
+    switch (*(*p)++) {
+    case '`':
+        return ispair(c) && matches(car(c), p) && matches(cdr(c), p);
+    case 's': return c == COMB_S;
+    case 'k': return c == COMB_K;
+    default: return c == COMB_I;
+    }
+}
+
+Cell recognize(Cell c, uint64_t hash)
+{
+    int j;
+    for (j = hash % REC_TABLE_SIZE; rec_table[j]; j = (j + 1) % REC_TABLE_SIZE) {
+        int i = rec_table[j] - 1;
+        const char *p = entry_term(i);
+        if (entry_hashes[i] != hash || !matches(c, &p))
+            continue;
+        if (i < NUM_NUMOPS)
+            return pair(numops[i].comb, c);
+        return mkchar((intptr_t)(i - NUM_NUMOPS));
+    }
+    return c;
+}
+
+void eval(Cell root);
+
+Cell whnf(Cell c)
+{
+    Cell *base = rd_stack.sp;
+    eval(c);
+    c = base[-1];
+    rd_stack.sp = base;
+    return c;
+}
+
+// Evaluates the n-th argument on the stack. Returns its value if it is a
+// number cell, and -1 otherwise.
+intptr_t num_arg(int n)
+{
+    Cell c = ARG(n);
+
+    if (!ischar(c)) {
+        c = whnf(c);
+        if (!ischar(c))
+            return -1;
+        ARG(n) = c;
+    }
+    return charof(c);
+}
+
+// number cells hold values below NUM_LIMIT
+#define NUM_LIMIT	(INTPTR_MAX >> 3)
+
+// The result of OP on x and y, or NULL when it cannot be computed natively
+// (division by zero, or a result too large for a number cell).
+Cell numop_apply(Cell op, intptr_t x, intptr_t y)
+{
+    switch (combof(op)) {
+    case NUMOP_ADD: return x + y < NUM_LIMIT ? mkchar(x + y) : NULL;
+    case NUMOP_SUB: return mkchar(x > y ? x - y : 0);
+    case NUMOP_MUL:
+        return (y == 0 || x < NUM_LIMIT / y) ? mkchar(x * y) : NULL;
+    case NUMOP_DIV: return y == 0 ? NULL : mkchar(x / y);
+    case NUMOP_MOD: return y == 0 ? NULL : mkchar(x % y);
+    case NUMOP_EQ: return x == y ? COMB_K : COMB_KI;
+    case NUMOP_NE: return x != y ? COMB_K : COMB_KI;
+    case NUMOP_LE: return x <= y ? COMB_K : COMB_KI;
+    case NUMOP_GE: return x >= y ? COMB_K : COMB_KI;
+    case NUMOP_LT: return x < y ? COMB_K : COMB_KI;
+    default: return x > y ? COMB_K : COMB_KI;  // NUMOP_GT
     }
 }
 
@@ -576,6 +792,22 @@ void eval(Cell root)
                 errexit("invalid output format (attempted to apply inc to a non-number)\n");
             SET(TOP, COMB_I, mkint(intof(c) + 1));
         }
+        else if (isnumop(TOP) && APPLICABLE(3))
+        { // OP term x y -> the result, or term x y (see "Numbers")
+            intptr_t x = num_arg(2), y = -1;
+            Cell r = NULL;
+            if (x >= 0 && (y = num_arg(3)) >= 0)
+                r = numop_apply(TOP, x, y);
+            if (r != NULL) {
+                DROP(3);
+                SET(TOP, COMB_I, r);
+                TOP = r;
+            }
+            else {
+                POP_;
+                TOP = cdr(TOP);	// the term
+            }
+        }
         else if (ischar(TOP) && APPLICABLE(2)) {
             intptr_t c = charof(TOP);
             if (c <= 0) {  /* CHAR(0) f z -> z */
@@ -647,6 +879,7 @@ int main(int argc, char *argv[])
 
     storage_init(INITIAL_OLD_SIZE);
     rs_init();
+    numops_init();
 
     root = load_program(prog_file);
 

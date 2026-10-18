@@ -1,0 +1,2 @@
+# (succ 64) + (succ (succ 0)) with the recognized +: the arguments are not number cells, so the term is reduced as it is
+`k````s``s`ks``s`kk``s`ks``s`k`sik`kk````s``s`ks``s`kk``si`ki``s`k`s``si`ki``si`k`s``s`ksk`````ss``ssk`s``s`ksk`sii``s``s`ksk``s``s`ksk`ki````s``s`ks``s`kk``s`ks``s`k`sik`kk```s``ssii``s``s`kskik
