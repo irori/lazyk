@@ -29,6 +29,8 @@ enum {
     V_GC,
 } verbosity = V_NONE;
 
+int warn_negative = 0;
+
 /**********************************************************************
  *  Storage management
  **********************************************************************/
@@ -695,7 +697,12 @@ Cell numop_apply(Cell op, intptr_t x, intptr_t y)
 {
     switch (combof(op)) {
     case NUMOP_ADD: return x + y < NUM_LIMIT ? mkchar(x + y) : NULL;
-    case NUMOP_SUB: return mkchar(x > y ? x - y : 0);
+    case NUMOP_SUB:
+        if (x < y && warn_negative)
+            fprintf(stderr,
+                    "warning: %lld - %lld is below zero; the result is 0\n",
+                    (long long)x, (long long)y);
+        return mkchar(x > y ? x - y : 0);
     case NUMOP_MUL:
         return (y == 0 || x < NUM_LIMIT / y) ? mkchar(x * y) : NULL;
     case NUMOP_DIV: return y == 0 ? NULL : mkchar(x / y);
@@ -931,6 +938,7 @@ void help(const char *progname) {
     printf("Usage: %s [options] sourcefile\n", progname);
     printf("  -h       print this help and exit\n");
     printf("  -u       disable stdout buffering\n");
+    printf("  -w       warn when a subtraction goes below zero\n");
     printf("  -v       print version and exit\n");
     printf("  -v[0-2]  set verbosity level (default: 0)\n");
 }
@@ -950,6 +958,8 @@ int main(int argc, char *argv[])
             return 0;
         } else if (strcmp(argv[i], "-u") == 0) {
             setbuf(stdout, NULL);
+        } else if (strcmp(argv[i], "-w") == 0) {
+            warn_negative = 1;
         } else if (strcmp(argv[i], "-v") == 0) {
             printf("Lazy K interpreter " VERSION " by irori\n");
             return 0;
