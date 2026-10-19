@@ -15,9 +15,11 @@
 
 #define VERSION "1.0.0"
 
-#define INITIAL_HEAP_SIZE 128*1024
-// After a GC, the heap is at least HEAP_RATIO times the live cells.
-#define HEAP_RATIO	3
+#define INITIAL_OLD_SIZE 128*1024
+#define NURSERY_SIZE	256*1024
+// After a major GC, the old space is at least OLD_SIZE_RATIO times the live
+// cells.
+#define OLD_SIZE_RATIO	3
 #define RDSTACK_SIZE	100000
 
 // Verbosity levels
@@ -53,7 +55,7 @@ typedef struct tagPair {
 #define ispair(c)	(TAG(c) == 0)
 #define car(c)		((c)->car)
 #define cdr(c)		((c)->cdr)
-#define SET(c,fst,snd)  ((c)->car = (fst), (c)->cdr = (snd))
+#define SET(c,fst,snd)  ((c)->car = (fst), (c)->cdr = (snd), write_barrier(c))
 
 /* integer */
 #define isint(c)	(TAG(c) == 1)
@@ -86,10 +88,30 @@ typedef struct tagPair {
 #define COPIED		mkimm(1)
 #define UNUSED_MARKER	mkimm(2)
 
-Pair *heap_area, *free_ptr;
-int heap_size, next_heap_size;
+// The GC is generational. New cells are allocated in a fixed-size nursery.
+// A minor GC copies the live cells of the nursery to the end of the old
+// space. When the old space has no room for them, a major GC copies all
+// live cells to a new old space.
+//
+// The reducer rewrites cells in place, so an old cell can refer to a young
+// cell. write_barrier() records such old cells in the remembered set. A minor
+// GC uses their references as roots.
+Pair *nursery;
+Pair *free_ptr;	  // the allocation pointer
+Pair *nursery_end;
+
+Pair *old_area;
+Pair *old_top;   // the end of used cells in the old space
+int old_size, next_old_size;
+
+Pair *copy_ptr;
+uintptr_t from_lo, from_hi;	// the cells that the current GC moves
+
+Cell *remset;
+size_t remset_len, remset_cap;
 
 double total_gc_time = 0.0;
+int num_minor_gc, num_major_gc;
 
 void gc_run(Cell *save1, Cell *save2);
 void rs_copy(void);
@@ -106,26 +128,51 @@ void errexit(char *fmt, ...)
     exit(1);
 }
 
+#define isyoung(c)	((Pair *)(c) >= nursery && (Pair *)(c) < nursery_end)
+
+void remember(Cell c)
+{
+    if (remset_len > 0 && remset[remset_len - 1] == c)
+        return;
+    if (remset_len == remset_cap) {
+        remset_cap = remset_cap ? remset_cap * 2 : 4096;
+        remset = realloc(remset, sizeof(Cell) * remset_cap);
+        if (remset == NULL)
+            errexit("Cannot allocate the remembered set\n");
+    }
+    remset[remset_len++] = c;
+}
+
+static inline void write_barrier(Cell c)
+{
+    if (!isyoung(c) && (isyoung(car(c)) || isyoung(cdr(c))))
+        remember(c);
+}
+
+Pair *alloc_space(int size)
+{
+    Pair *p = malloc(sizeof(Pair) * size);
+    if (p == NULL)
+        errexit("Cannot allocate heap storage (%d cells)\n", size);
+    assert(((intptr_t)p & 3) == 0 && (sizeof(Pair) & 3) == 0);
+    return p;
+}
+
 void storage_init(int size)
 {
-    heap_size = size;
-    heap_area = malloc(sizeof(Pair) * heap_size);
-    if (heap_area == NULL)
-        errexit("Cannot allocate heap storage (%d cells)\n", heap_size);
-    assert(((intptr_t)heap_area & 3) == 0 && (sizeof(Pair) & 3) == 0);
-    
-    free_ptr = heap_area;
-    heap_area += heap_size;
-    next_heap_size = heap_size * 3 / 2;
+    nursery = free_ptr = alloc_space(NURSERY_SIZE);
+    nursery_end = nursery + NURSERY_SIZE;
+    old_size = next_old_size = size;
+    old_area = old_top = alloc_space(old_size);
 }
 
 Cell pair(Cell fst, Cell snd)
 {
     Cell c;
-    if (free_ptr >= heap_area)
+    if (free_ptr >= nursery_end)
         gc_run(&fst, &snd);
 
-    assert(free_ptr < heap_area);
+    assert(free_ptr < nursery_end);
     c = free_ptr++;
     car(c) = fst;
     cdr(c) = snd;
@@ -135,58 +182,87 @@ Cell pair(Cell fst, Cell snd)
 Cell alloc(int n)
 {
     Cell p;
-    if (free_ptr + n > heap_area)
+    if (free_ptr + n > nursery_end)
         gc_run(NULL, NULL);
 
-    assert(free_ptr + n <= heap_area);
+    assert(free_ptr + n <= nursery_end);
     p = free_ptr;
     free_ptr += n;
     return p;
 }
 
-
-void gc_run(Cell *save1, Cell *save2)
+void copy_roots(Cell *save1, Cell *save2)
 {
-    static Pair* free_area = NULL;
-    int num_alive;
-    Pair *scan;
-    clock_t start = clock();
-
-    if (free_area == NULL) {
-        free_area = malloc(sizeof(Pair) * next_heap_size);
-        if (free_area == NULL)
-            errexit("Cannot allocate heap storage (%d cells)\n",
-                    next_heap_size);
-    }
-
-    free_ptr = scan = free_area;
-    free_area = heap_area - heap_size;
-    heap_area = free_ptr + next_heap_size;
-
     rs_copy();
     if (save1)
         *save1 = copy_ref(*save1);
     if (save2)
         *save2 = copy_ref(*save2);
+}
 
-    while (scan < free_ptr) {
+void scan_copied(Pair *scan)
+{
+    while (scan < copy_ptr) {
         car(scan) = copy_ref(car(scan));
         cdr(scan) = copy_ref(cdr(scan));
         scan++;
     }
+}
 
-    num_alive = free_ptr - (heap_area - next_heap_size);
-    if (verbosity >= V_GC)
-        fprintf(stderr, "GC: %d / %d\n", num_alive, heap_size);
+void minor_gc(Cell *save1, Cell *save2)
+{
+    size_t i;
 
-    if (heap_size != next_heap_size || num_alive * HEAP_RATIO > next_heap_size) {
-        heap_size = next_heap_size;
-        if (num_alive * HEAP_RATIO > next_heap_size)
-            next_heap_size = num_alive * HEAP_RATIO;
-
-        free(free_area);
-        free_area = NULL;
+    from_lo = (uintptr_t)nursery;
+    from_hi = (uintptr_t)nursery_end;
+    copy_ptr = old_top;
+    copy_roots(save1, save2);
+    for (i = 0; i < remset_len; i++) {
+        Cell c = remset[i];
+        car(c) = copy_ref(car(c));
+        cdr(c) = copy_ref(cdr(c));
     }
+    scan_copied(old_top);
+    old_top = copy_ptr;
+    num_minor_gc++;
+}
+
+void major_gc(Cell *save1, Cell *save2)
+{
+    int used = (old_top - old_area) + (free_ptr - nursery);
+    int size = next_old_size > used ? next_old_size : used;
+    Pair *area = alloc_space(size);
+    int num_alive;
+
+    from_lo = 0;
+    from_hi = UINTPTR_MAX;
+    copy_ptr = area;
+    copy_roots(save1, save2);
+    scan_copied(area);
+
+    free(old_area);
+    old_area = area;
+    old_size = size;
+    old_top = copy_ptr;
+    num_major_gc++;
+
+    num_alive = old_top - old_area;
+    if (verbosity >= V_GC)
+        fprintf(stderr, "GC: %d / %d\n", num_alive, old_size);
+    if (num_alive * OLD_SIZE_RATIO > next_old_size)
+        next_old_size = num_alive * OLD_SIZE_RATIO;
+}
+
+void gc_run(Cell *save1, Cell *save2)
+{
+    clock_t start = clock();
+
+    if (old_top + (free_ptr - nursery) > old_area + old_size)
+        major_gc(save1, save2);
+    else
+        minor_gc(save1, save2);
+    free_ptr = nursery;
+    remset_len = 0;
 
     total_gc_time += (clock() - start) / (double)CLOCKS_PER_SEC;
 }
@@ -205,12 +281,12 @@ Cell copy_cell(Cell c)
 {
     Cell r;
 
-    if (!ispair(c))
+    if (!ispair(c) || (uintptr_t)c - from_lo >= from_hi - from_lo)
         return c;
     if (car(c) == COPIED)
         return cdr(c);
 
-    r = free_ptr++;
+    r = copy_ptr++;
     car(r) = car(c);
     cdr(r) = cdr(c);
     car(c) = COPIED;
@@ -482,6 +558,7 @@ void eval(Cell root)
             POP_;
             a = pair(cdr(TOP), COMB_KI);
             cdr(TOP) = a;
+            write_barrier(TOP);
         }
         else if (TOP == COMB_INC && APPLICABLE(1))
         { /* INC x -> eval(x)+1 */
@@ -563,7 +640,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    storage_init(INITIAL_HEAP_SIZE);
+    storage_init(INITIAL_OLD_SIZE);
     rs_init();
 
     root = load_program(prog_file);
@@ -576,7 +653,8 @@ int main(int argc, char *argv[])
 
         printf("\n%lld reductions\n", (long long)reductions);
         printf("  total eval time --- %5.2f sec.\n", evaltime - total_gc_time);
-        printf("  total gc time   --- %5.2f sec.\n", total_gc_time);
+        printf("  total gc time   --- %5.2f sec. (%d minor, %d major)\n",
+               total_gc_time, num_minor_gc, num_major_gc);
         printf("  max stack depth --- %d\n", rs_max_depth());
     }
     return 0;
