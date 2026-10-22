@@ -722,6 +722,10 @@ Cell numop_apply(Cell op, intptr_t x, intptr_t y)
 
 int64_t reductions;
 
+// CHAR(0) behaves as K I.
+#define ISCONST(c)	((ispair(c) && car(c) == COMB_K) || (c) == mkchar(0))
+#define CONSTOF(c)	((c) == mkchar(0) ? COMB_I : cdr(c))
+
 void eval(Cell root)
 {
     Cell *bottom = rd_stack.sp;
@@ -738,26 +742,26 @@ void eval(Cell root)
         }
         else if (TOP == COMB_S && APPLICABLE(3)) {
             Cell f = ARG(1), g = ARG(2);
-            if (ispair(f) && car(f) == COMB_K && ispair(g) && car(g) == COMB_K) {
+            if (ISCONST(f) && ISCONST(g)) {
                 /* S (K a) (K b) x -> a b */
-                f = cdr(f);
-                g = cdr(g);
+                f = CONSTOF(f);
+                g = CONSTOF(g);
                 DROP(3);
                 SET(TOP, f, g);
             }
-            else if (ispair(f) && car(f) == COMB_K) {
+            else if (ISCONST(f)) {
                 /* S (K a) g x -> a (g x) */
                 Cell gx = alloc(1);
                 SET(gx, ARG(2), ARG(3));
-                f = cdr(ARG(1));
+                f = CONSTOF(ARG(1));
                 DROP(3);
                 SET(TOP, f, gx);
             }
-            else if (ispair(g) && car(g) == COMB_K) {
+            else if (ISCONST(g)) {
                 /* S f (K b) x -> f x b */
                 Cell fx = alloc(1);
                 SET(fx, ARG(1), ARG(3));
-                g = cdr(ARG(2));
+                g = CONSTOF(ARG(2));
                 DROP(3);
                 SET(TOP, fx, g);
             }
