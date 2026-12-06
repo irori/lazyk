@@ -656,11 +656,12 @@ int main(int argc, char *argv[])
     if (verbosity >= V_STATS) {
         double evaltime = (clock() - start) / (double)CLOCKS_PER_SEC;
 
-        printf("\n%lld reductions\n", (long long)reductions);
-        printf("  total eval time --- %5.2f sec.\n", evaltime - total_gc_time);
-        printf("  total gc time   --- %5.2f sec. (%d minor, %d major)\n",
-               total_gc_time, num_minor_gc, num_major_gc);
-        printf("  max stack depth --- %d\n", rs_max_depth());
+        fflush(stdout);
+        fprintf(stderr, "\n%lld reductions\n", (long long)reductions);
+        fprintf(stderr, "  total eval time --- %5.2f sec.\n", evaltime - total_gc_time);
+        fprintf(stderr, "  total gc time   --- %5.2f sec. (%d minor, %d major)\n",
+                total_gc_time, num_minor_gc, num_major_gc);
+        fprintf(stderr, "  max stack depth --- %d\n", rs_max_depth());
     }
     return 0;
 }
