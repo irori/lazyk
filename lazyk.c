@@ -17,8 +17,8 @@
 
 #define INITIAL_OLD_SIZE 128*1024
 #define NURSERY_SIZE	256*1024
-// After a major GC, the old space is at least OLD_SIZE_RATIO times the live
-// cells.
+// After a major GC, the old space may hold up to OLD_SIZE_RATIO times the
+// live cells (but at least INITIAL_OLD_SIZE cells).
 #define OLD_SIZE_RATIO	3
 #define RDSTACK_SIZE	100000
 
@@ -102,7 +102,8 @@ Pair *nursery_end;
 
 Pair *old_area;
 Pair *old_top;   // the end of used cells in the old space
-int old_size, next_old_size;
+int old_limit;   // the number of cells the old space may hold
+int old_target;  // live cells * OLD_SIZE_RATIO at the last major GC
 
 Pair *copy_ptr;
 uintptr_t from_lo, from_hi;	// the cells that the current GC moves
@@ -162,8 +163,8 @@ void storage_init(int size)
 {
     nursery = free_ptr = alloc_space(NURSERY_SIZE);
     nursery_end = nursery + NURSERY_SIZE;
-    old_size = next_old_size = size;
-    old_area = old_top = alloc_space(old_size);
+    old_limit = old_target = size;
+    old_area = old_top = alloc_space(old_limit);
 }
 
 Cell pair(Cell fst, Cell snd)
@@ -230,7 +231,7 @@ void minor_gc(Cell *save1, Cell *save2)
 void major_gc(Cell *save1, Cell *save2)
 {
     int used = (old_top - old_area) + (free_ptr - nursery);
-    int size = next_old_size > used ? next_old_size : used;
+    int size = old_target > used ? old_target : used;
     Pair *area = alloc_space(size);
     int num_alive;
 
@@ -242,22 +243,26 @@ void major_gc(Cell *save1, Cell *save2)
 
     free(old_area);
     old_area = area;
-    old_size = size;
     old_top = copy_ptr;
     num_major_gc++;
 
     num_alive = old_top - old_area;
+    old_target = num_alive * OLD_SIZE_RATIO;
+    if (old_target < INITIAL_OLD_SIZE)
+        old_target = INITIAL_OLD_SIZE;
+    // The new area was sized to hold every cell that could have survived, so
+    // it can be larger than the target. Leave the excess unused; otherwise
+    // the old space would grow on every major GC.
+    old_limit = size < old_target ? size : old_target;
     if (verbosity >= V_GC)
-        fprintf(stderr, "GC: %d / %d\n", num_alive, old_size);
-    if (num_alive * OLD_SIZE_RATIO > next_old_size)
-        next_old_size = num_alive * OLD_SIZE_RATIO;
+        fprintf(stderr, "GC: %d / %d\n", num_alive, old_limit);
 }
 
 void gc_run(Cell *save1, Cell *save2)
 {
     clock_t start = clock();
 
-    if (old_top + (free_ptr - nursery) > old_area + old_size)
+    if (old_top + (free_ptr - nursery) > old_area + old_limit)
         major_gc(save1, save2);
     else
         minor_gc(save1, save2);
