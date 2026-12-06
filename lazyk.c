@@ -13,7 +13,7 @@
 #include <assert.h>
 #include <stdint.h>
 
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 
 #define INITIAL_OLD_SIZE 128*1024
 #define NURSERY_SIZE	256*1024
